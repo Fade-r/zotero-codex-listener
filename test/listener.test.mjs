@@ -8,17 +8,11 @@ const listener = await readFile(new URL('../addon/content/listener.js', import.m
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; };
 
-// Exercise the actual listener with Zotero events, a delayed subprocess and a fake clock.
-async function fixture(t, { delayedStart = false, delayedSend = false, group = false, environment = { Path: 'D:\\Apps\\nodejs' }, nodeMissing = false } = {}) {
-  const timers = new Map(), requests = [], processes = [], elements = [];
-  let timerID = 0, observer, handler, annotations = [], failSend = false;
-  const launch = deferred();
-  const events = new Map(), saved = new Map();
-  const alerts = [], searches = [], commands = [], confirmations = [];
-  let confirmResult = false, note = null;
-  let promptValue = null;
-  const file = () => ({ path: 'test-temp/bridge.mjs', append() {}, createUnique() {}, clone: file, exists: () => false });
+function createDoc() {
+  const events = new Map(), elements = [];
   const doc = {
+    events,
+    getElementById: id => id === 'appearance' ? { parentNode: { insertBefore() {} } } : null,
     documentElement: { clientWidth: 800 },
     addEventListener: (type, fn) => events.set(type, fn),
     removeEventListener: type => events.delete(type),
@@ -37,8 +31,23 @@ async function fixture(t, { delayedStart = false, delayedSend = false, group = f
     }
   };
   doc.body = { append() {} };
+  return doc;
+}
+
+// Exercise the actual listener with Zotero events, a delayed subprocess and a fake clock.
+async function fixture(t, { delayedStart = false, delayedSend = false, group = false, environment = { Path: 'D:\\Apps\\nodejs' }, nodeMissing = false } = {}) {
+  const timers = new Map(), requests = [], processes = [];
+  let timerID = 0, observer, handler, annotations = [], failSend = false;
+  const launch = deferred();
+  const saved = new Map();
+  const alerts = [], searches = [], commands = [], confirmations = [];
+  let confirmResult = false, note = null;
+  let promptValue = null;
+  const file = () => ({ path: 'test-temp/bridge.mjs', append() {}, createUnique() {}, clone: file, exists: () => false });
+  const doc = createDoc();
   const paper = { key: 'PAPER', libraryID: 1, isRegularItem: () => true, getNotes: () => note ? [2] : [], getField: () => 'Synthetic paper' };
   const attachment = { key: 'PDF', libraryID: 1, parentItem: paper, getAnnotations: () => annotations };
+  const other = { ...attachment, key: 'OTHER', getAnnotations: () => [] };
   const reader = { itemID: 1 }, readers = [reader];
   const Subprocess = {
     getEnvironment: () => environment,
@@ -69,7 +78,7 @@ async function fixture(t, { delayedStart = false, delayedSend = false, group = f
     Zotero: {
       Prefs: { get: name => saved.get(name) || (name.endsWith('targets') ? '{"1/PDF":"12345678-1234-1234-1234-123456789abc"}' : ''), set: (name, value) => saved.set(name, value) },
       getMainWindow() {},
-      Items: { get: id => id === 2 ? note : attachment }, Libraries: { get: () => group ? { libraryType: 'group', groupID: 42 } : { libraryType: 'user' } },
+      Items: { get: id => id === 2 ? note : id === 3 ? other : attachment }, Libraries: { get: () => group ? { libraryType: 'group', groupID: 42 } : { libraryType: 'user' } },
       Reader: { _readers: readers, registerEventListener: (_, fn) => { handler = fn; }, unregisterEventListener() {} },
       Notifier: { registerObserver: obj => { observer = obj; return 1; }, unregisterObserver() {} },
       getTempDirectory: file, File: { putContentsAsync: async () => {}, getContentsAsync: async channel => {
@@ -89,9 +98,18 @@ async function fixture(t, { delayedStart = false, delayedSend = false, group = f
   });
   vm.runInContext(core, context); vm.runInContext(listener, context);
   await context.Listener.startup(); handler({ reader, doc, append() {} });
+  reader._iframeWindow = { document: doc };
   t.after(() => context.Listener.shutdown());
   return {
-    button: doc.querySelector('.codex-listener-button'), arrow: doc.querySelector('.codex-listener-settings'), doc, events, saved,
+    button: doc.querySelector('.codex-listener-button'), arrow: doc.querySelector('.codex-listener-settings'), doc, events: doc.events, saved,
+    open(itemID = 3) {
+      const doc = createDoc(), reader = { itemID, _iframeWindow: { document: doc } };
+      readers.push(reader);
+      handler({ reader, doc, append() {} });
+      return { button: doc.querySelector('.codex-listener-button'), arrow: doc.querySelector('.codex-listener-settings'), doc };
+    },
+    closeFirst() { readers.shift(); observer.notify('close', 'tab'); },
+    select() { observer.notify('select', 'tab'); },
     shutdown: () => context.Listener.shutdown(), requests, processes, launch, readers, alerts, searches, commands, timers, confirmations,
     set confirmResult(value) { confirmResult = value; },
     set note(value) { note = value === null ? null : { key: 'NOTE', libraryID: 1, getNote: () => value }; },
@@ -104,6 +122,95 @@ async function fixture(t, { delayedStart = false, delayedSend = false, group = f
 }
 const annotation = comment => ({ key: 'ANN', libraryID: 1, annotationType: 'highlight', annotationText: 'Synthetic quote', annotationComment: comment, annotationPageLabel: '2' });
 const payload = request => JSON.parse(request.prompt.slice(request.prompt.indexOf('{')));
+
+test('another PDF cannot take over a listener or drop pending edits, even via stale clicks', async t => {
+  const f = await fixture(t), b = f.open();
+  f.saved.set('extensions.zotero-codex-listener.targets', JSON.stringify({
+    '1/PDF': '12345678-1234-1234-1234-123456789abc', '1/OTHER': '87654321-1234-1234-1234-123456789abc'
+  }));
+  await f.button.onclick();
+  f.annotations = [annotation('pending')]; f.event();
+  await b.button.onclick();
+  assert.equal(f.processes[0].killed, false);
+  assert.equal(f.processes.length, 1);
+  assert.equal(f.button.textContent, '● 监听中');
+  assert.equal(b.button.disabled, true);
+  assert.match(b.button.textContent, /已占用/);
+  f.confirmResult = true; await f.button.onclick();
+  assert.equal(f.confirmations.length, 1);
+  assert.equal(f.sends()[0].threadId, '12345678-1234-1234-1234-123456789abc');
+  assert.equal(b.button.disabled, false);
+  await b.button.onclick();
+  assert.equal(f.button.disabled, true);
+  await b.button.onclick(); await f.button.onclick();
+  assert.equal(f.button.textContent, '● 监听中');
+});
+
+test('a second PDF opened while connecting unlocks after cancellation and close', async t => {
+  const f = await fixture(t, { delayedStart: true });
+  const starting = f.button.onclick(); await tick();
+  const b = f.open();
+  assert.equal(b.button.disabled, true);
+  await f.button.onclick();
+  assert.equal(b.button.disabled, false);
+  f.launch.resolve(); await starting;
+  await f.button.onclick();
+  assert.equal(b.button.disabled, true);
+  f.closeFirst(); await f.run(0);
+  assert.equal(b.button.disabled, false);
+  assert.equal(b.button.textContent, '○ 监听');
+});
+
+test('settings on another PDF cannot stop the active connection', async t => {
+  const f = await fixture(t), b = f.open();
+  b.arrow.onclick(click(b.arrow));
+  const oldMenu = b.doc.querySelector('.codex-listener-menu');
+  await f.button.onclick();
+  f.promptValue = 'invalid';
+  oldMenu.children[0].onclick(click(oldMenu.children[0]));
+  b.arrow.onclick(click(b.arrow));
+  assert.equal(b.doc.querySelector('.codex-listener-menu'), null);
+  assert.equal(f.processes[0].killed, false);
+  assert.equal(f.alerts.length, 0);
+  assert.equal(b.arrow.disabled, true);
+  await f.button.onclick();
+  assert.equal(b.arrow.disabled, false);
+});
+
+test('switching back restores a detached toolbar and the original PDF can restart', async t => {
+  const f = await fixture(t), b = f.open();
+  await f.button.onclick();
+  const otherControl = b.doc.querySelector('.codex-listener-control');
+  otherControl.isConnected = false;
+  await f.button.onclick();
+  otherControl.isConnected = true;
+  f.select(); await f.run(0);
+  assert.equal(b.button.disabled, false);
+  await f.button.onclick();
+  const old = f.doc.querySelector('.codex-listener-control');
+  old.remove(); f.select(); await f.run(0);
+  const replacement = f.doc.querySelector('.codex-listener-button');
+  assert.equal(replacement.textContent, '● 监听中');
+  assert.equal(b.button.disabled, true);
+  await replacement.onclick(); await replacement.onclick();
+  assert.equal(replacement.textContent, '● 监听中');
+  assert.equal(f.processes.length, 3);
+});
+
+test('timeout and failed delivery unlock other PDFs without leaving the owner stuck', async t => {
+  const f = await fixture(t), b = f.open();
+  setIdle(f, '1'); await f.button.onclick();
+  await f.run(60000);
+  assert.equal(b.button.disabled, false);
+  await f.button.onclick(); f.failSend = true;
+  f.annotations = [annotation('pending')]; f.event(); await f.run(1500);
+  assert.equal(b.button.disabled, false);
+  assert.equal(b.arrow.disabled, false);
+  assert.equal(f.alerts.length, 1);
+  await f.button.onclick();
+  assert.equal(f.button.textContent, '● 监听中');
+  assert.equal(b.button.disabled, true);
+});
 
 test('baseline is silent; changes and deleted text are delivered once', async t => {
   const f = await fixture(t); f.annotations = [annotation('old')];
@@ -251,15 +358,19 @@ test('manual stop does not ask about changes that cancel out', async t => {
 test('manual send-and-stop waits for in-flight delivery and sends only subsequent changes', async t => {
   const f = await fixture(t, { delayedSend: true }); setIdle(f, '1'); await f.button.onclick();
   f.annotations = [annotation('first')]; f.event(); await f.run(1500);
+  const b = f.open();
+  assert.equal(b.button.disabled, true);
   f.annotations = [annotation('second')]; f.event(); f.confirmResult = true;
   const stopping = f.button.onclick();
-  await f.button.onclick(); assert.equal(f.confirmations.length, 1);
+  await b.button.onclick(); await f.button.onclick(); assert.equal(f.confirmations.length, 1);
   await f.run(60000); assert.equal(f.processes[0].killed, false);
   f.processes[0].reply(f.sends()[0]); await tick();
   assert.equal(f.sends().length, 2);
   assert.equal(payload(f.sends()[1]).changes[0].before.comment, 'first');
   assert.equal(payload(f.sends()[1]).changes[0].after.comment, 'second');
+  assert.equal(b.button.disabled, true);
   f.processes[0].reply(f.sends()[1]); await stopping;
+  assert.equal(b.button.disabled, false);
   assert.equal(f.processes[0].killed, true); assert.equal(f.timers.size, 0);
 });
 test('manual send-and-stop reports a failed delivery once without retrying', async t => {

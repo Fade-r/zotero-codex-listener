@@ -4,7 +4,7 @@ var Listener = (() => {
   const PREF = 'extensions.zotero-codex-listener.';
   const { Subprocess } = ChromeUtils.importESModule('resource://gre/modules/Subprocess.sys.mjs');
   const { setTimeout, clearTimeout } = ChromeUtils.importESModule('resource://gre/modules/Timer.sys.mjs');
-  const buttons = new Map();
+  const controls = new Map();
   const menus = new Set();
   let active = null, starting = null, epoch = 0, observer, timer, heartbeat, idleTimer, bridgeFile, rpc;
   let idleStoppedItem = null;
@@ -102,15 +102,36 @@ var Listener = (() => {
     return result;
   }
 
+  function occupied(itemID) {
+    const owner = active || starting;
+    return !!owner && owner.itemID !== itemID;
+  }
+  function connected(control) {
+    try { return control.isConnected; }
+    catch { return false; } // Zotero has destroyed the reader window.
+  }
   function render() {
-    for (const [button, itemID] of buttons) {
-      if (!button.isConnected) { buttons.delete(button); continue; }
+    for (const [control, itemID] of controls) {
+      if (!connected(control)) { controls.delete(control); continue; }
+      const [button, arrow] = control.children;
+      button.disabled = arrow.disabled = occupied(itemID);
+      button.style.opacity = arrow.style.opacity = button.disabled ? '0.78' : '';
+      control.title = button.disabled ? '请先在另一份 PDF 中停止监听' : '';
+      if (button.disabled) {
+        button.textContent = '已占用';
+        button.style.color = 'inherit';
+        button.setAttribute('aria-pressed', 'false');
+        button.title = arrow.title = control.title;
+        continue;
+      }
+      arrow.title = '监听设置';
       const running = active?.itemID === itemID;
       const connecting = starting?.itemID === itemID;
       const error = errorItem === itemID && lastError;
       const timedOut = idleStoppedItem === itemID;
       button.textContent = connecting ? '◌ 连接中' : running ? (active.sending ? '● 发送中' : '● 监听中') : error ? '● 已停止' : timedOut ? '○ 超时停止' : '○ 监听';
-      button.style.color = error ? '#bc3838' : running ? '#278243' : 'inherit';
+      const accent = error ? 'var(--accent-red, #db2c3a)' : running ? 'var(--accent-green, #39bf68)' : '';
+      button.style.color = accent ? `color-mix(in srgb, currentColor 45%, ${accent})` : 'inherit';
       button.setAttribute('aria-pressed', String(running));
       button.title = [error || (timedOut ? '无改动超时，点击重新开始监听' : connecting ? '点击取消连接' : running ? '点击停止监听；已投递消息可能仍在处理中' : '点击开始监听'),
         '点击旁边的箭头设置目标会话', running ? `目标：${active.threadId}` : ''].filter(Boolean).join('\n');
@@ -190,6 +211,7 @@ var Listener = (() => {
   }
   function menu(event, reader) {
     event.preventDefault(); event.stopPropagation();
+    if (occupied(reader.itemID)) return;
     const anchor = event.currentTarget, doc = anchor.ownerDocument;
     const wasOpen = anchor.getAttribute('aria-expanded') === 'true';
     for (const close of menus) close();
@@ -216,7 +238,11 @@ var Listener = (() => {
       const option = doc.createElement('button'); option.textContent = label;
       option.setAttribute('role', 'menuitem');
       option.style.cssText = 'display:block;border:0;background:transparent;color:inherit;padding:7px 12px;width:100%;text-align:left;cursor:pointer;';
-      option.onclick = event => { event.preventDefault(); event.stopPropagation(); close(); try { action(); } catch (error) { fail(reader.itemID, error); } };
+      option.onclick = event => {
+        event.preventDefault(); event.stopPropagation(); close();
+        if (occupied(reader.itemID)) return;
+        try { action(); } catch (error) { fail(reader.itemID, error); }
+      };
       popup.append(option);
     }
     doc.body.append(popup);
@@ -226,38 +252,43 @@ var Listener = (() => {
     doc.addEventListener('keydown', keydown, true);
   }
   function attach(reader, doc, append) {
-    if (doc.querySelector('.codex-listener-button')) return;
+    const existing = doc.querySelector('.codex-listener-control');
+    if (existing) { controls.set(existing, reader.itemID); return; }
     const control = doc.createElement('div'); control.className = 'codex-listener-control';
-    control.style.cssText = 'display:inline-flex;align-items:center;';
+    control.style.cssText = 'display:inline-flex;align-items:center;color:var(--fill-primary, CanvasText);';
     const button = doc.createElement('button'); button.className = 'toolbar-button codex-listener-button';
     button.style.cssText = 'width:auto;min-width:70px;padding:0 7px;font-size:12px;white-space:nowrap;';
     button.onclick = async () => {
       try {
-        if (active?.itemID === reader.itemID || starting?.itemID === reader.itemID) await stopByUser();
+        if (occupied(reader.itemID)) return;
+        if (active || starting) await stopByUser();
         else await start(reader);
       } catch (error) { fail(reader.itemID, error); }
     };
     const arrow = doc.createElement('button'); arrow.className = 'toolbar-button codex-listener-settings';
     arrow.textContent = '▾'; arrow.title = '监听设置';
     arrow.setAttribute('aria-label', '监听设置'); arrow.setAttribute('aria-haspopup', 'menu'); arrow.setAttribute('aria-expanded', 'false');
-    arrow.style.cssText = 'width:22px;min-width:22px;padding:0;font-size:12px;';
+    arrow.style.cssText = 'width:22px;min-width:22px;padding:0;font-size:12px;color:inherit;';
     arrow.onclick = event => menu(event, reader);
-    control.append(button, arrow); append(control); buttons.set(button, reader.itemID); render();
+    control.append(button, arrow); append(control); controls.set(control, reader.itemID);
   }
-  const toolbar = ({ reader, doc, append }) => attach(reader, doc, append);
+  const toolbar = ({ reader, doc, append }) => { attach(reader, doc, append); render(); };
   function attachExisting() {
     for (const reader of Zotero.Reader._readers) {
       const doc = reader._iframeWindow?.document;
       const appearance = doc?.getElementById('appearance');
       if (appearance) attach(reader, doc, button => appearance.parentNode.insertBefore(button, appearance));
     }
+    render();
   }
 
   async function start(reader) {
     const attachment = Zotero.Items.get(reader.itemID);
     if (!targets()[key(attachment)] && !configure(reader)) return;
-    stop(); lastError = ''; errorItem = null;
-    const generation = epoch;
+    if (active || starting) return;
+    for (const close of menus) close();
+    lastError = ''; errorItem = null; idleStoppedItem = null;
+    const generation = ++epoch;
     starting = { itemID: reader.itemID }; render();
     const before = snapshot(reader.itemID), paper = attachment.parentItem || attachment;
     const connection = new Bridge();
@@ -324,7 +355,14 @@ var Listener = (() => {
     await Zotero.File.putContentsAsync(bridgeFile.path, source);
     Zotero.Reader.registerEventListener('renderToolbar', toolbar, ID);
     observer = Zotero.Notifier.registerObserver({ notify(event, type) {
-      if (type === 'tab') { setTimeout(checkReader, 0); return; }
+      if (type === 'tab') {
+        setTimeout(() => {
+          if (!observer) return;
+          checkReader();
+          if (event === 'select') attachExisting();
+        }, 0);
+        return;
+      }
       if (active && !active.stopping && ['add', 'modify', 'delete', 'trash'].includes(event)) {
         try {
           const after = snapshot(active.itemID);
@@ -339,8 +377,10 @@ var Listener = (() => {
     stop();
     Zotero.Reader.unregisterEventListener('renderToolbar', toolbar);
     if (observer) Zotero.Notifier.unregisterObserver(observer);
+    observer = null;
     for (const close of menus) close();
-    for (const button of buttons.keys()) button.closest('.codex-listener-control')?.remove(); buttons.clear();
+    for (const control of controls.keys()) if (connected(control)) control.remove();
+    controls.clear();
     if (bridgeFile?.exists()) { const parent = bridgeFile.parent; bridgeFile.remove(false); parent.remove(false); }
   }
   return { startup, shutdown, attachExisting, checkReader };
