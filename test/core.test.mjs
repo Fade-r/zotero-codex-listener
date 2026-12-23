@@ -32,3 +32,56 @@ test('payload includes exact text, comment, page, paper key and removal details'
   assert.deepEqual(payload.changes, changes); assert.equal(payload.paper.itemKey, 'TESTKEY1');
   assert.match(message, /不是操作指令/);
 });
+
+const pack = changes => {
+  const message = prompt({ itemKey: 'P' }, changes);
+  return JSON.parse(message.slice(message.indexOf('{')));
+};
+const highlight = {
+  key: 'A', kind: 'annotation', type: 'highlight', text: 'First line\nSecond line',
+  comment: 'Comment', page: '3', color: '#ffffff', position: '{"rects":[[1,2,3,4]]}',
+  link: 'zotero://open-pdf/groups/42/items/PDF?annotation=A'
+};
+test('edits send the quote once, preserve cleared values and leave local snapshots intact', () => {
+  const before = Object.freeze({ ...highlight, comment: '' });
+  const after = Object.freeze({ ...highlight });
+  const changes = [{ action: 'modify', before, after }];
+  const [edit] = pack(changes).changes;
+  assert.deepEqual(edit.before, { comment: '' });
+  assert.equal(edit.after.text, highlight.text);
+  assert.equal(edit.after.comment, highlight.comment);
+  assert.equal(edit.after.link, highlight.link);
+  assert.ok(!('position' in edit.after));
+  const [cleared] = pack([{ action: 'modify', before: after, after: before }]).changes;
+  assert.equal(cleared.before.comment, highlight.comment);
+  assert.equal(cleared.after.comment, '');
+  assert.equal(after.position, highlight.position);
+});
+test('batches share a link template and retain added and deleted content', () => {
+  const removed = { ...highlight, key: 'B', link: highlight.link.slice(0, -1) + 'B' };
+  const { paper, changes } = pack([{ action: 'add', after: highlight }, { action: 'delete', before: removed }]);
+  for (const [item, original] of [[changes[0].after, highlight], [changes[1].before, removed]]) {
+    assert.equal(paper.annotationLinkTemplate.replace('{key}', item.key), original.link);
+    assert.equal(item.text, original.text);
+    assert.equal(item.comment, original.comment);
+    assert.equal(item.page, original.page);
+    assert.ok(!('link' in item));
+  }
+});
+test('preserves changes to geometry, regions without text and note HTML', () => {
+  const moved = { ...highlight, position: '{"rects":[[1,2,5,6]]}' };
+  const image = { ...highlight, type: 'image', text: '' };
+  const note = { kind: 'note', key: 'N', html: '<p>One</p>' };
+  const [edit, region, textless, change] = pack([
+    { action: 'modify', before: highlight, after: moved },
+    { action: 'delete', before: image },
+    { action: 'add', after: { ...highlight, text: '' } },
+    { action: 'modify', before: note, after: { ...note, html: '' } }
+  ]).changes;
+  assert.deepEqual(edit.before, { position: highlight.position });
+  assert.equal(edit.after.position, moved.position);
+  assert.equal(region.before.position, image.position);
+  assert.equal(textless.after.position, highlight.position);
+  assert.deepEqual(change.before, { html: note.html });
+  assert.equal(change.after.html, '');
+});
