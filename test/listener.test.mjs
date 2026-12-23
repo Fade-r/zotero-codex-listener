@@ -35,9 +35,9 @@ function createDoc() {
 }
 
 // Exercise the actual listener with Zotero events, a delayed subprocess and a fake clock.
-async function fixture(t, { delayedStart = false, delayedSend = false, group = false, environment = { Path: 'D:\\Apps\\nodejs' }, nodeMissing = false } = {}) {
+async function fixture(t, { delayedStart = false, delayedSend = false, group = false, environment = { Path: 'D:\\Apps\\nodejs' }, nodeMissing = false, files = new Map() } = {}) {
   const timers = new Map(), requests = [], processes = [];
-  let timerID = 0, observer, handler, annotations = [], failSend = false;
+  let timerID = 0, observer, handler, annotations = [], failSend = false, registrations = 0;
   const launch = deferred();
   const saved = new Map();
   const alerts = [], searches = [], commands = [], confirmations = [];
@@ -48,6 +48,15 @@ async function fixture(t, { delayedStart = false, delayedSend = false, group = f
   const paper = { key: 'PAPER', libraryID: 1, isRegularItem: () => true, getNotes: () => note ? [2] : [], getField: () => 'Synthetic paper' };
   const attachment = { key: 'PDF', libraryID: 1, parentItem: paper, getAnnotations: () => annotations };
   const other = { ...attachment, key: 'OTHER', getAnnotations: () => [] };
+  const IOUtils = {
+    makeDirectory: async () => {},
+    exists: async name => files.has(name),
+    readJSON: async name => JSON.parse(files.get(name)),
+    async writeJSON(name, data, { tmpPath }) {
+      assert.equal(tmpPath, name + '.tmp');
+      files.set(name, JSON.stringify(data));
+    }
+  };
   const reader = { itemID: 1 }, readers = [reader];
   const Subprocess = {
     getEnvironment: () => environment,
@@ -77,10 +86,10 @@ async function fixture(t, { delayedStart = false, delayedSend = false, group = f
   const context = vm.createContext({
     Zotero: {
       Prefs: { get: name => saved.get(name) || (name.endsWith('targets') ? '{"1/PDF":"12345678-1234-1234-1234-123456789abc"}' : ''), set: (name, value) => saved.set(name, value) },
-      getMainWindow() {},
+      getMainWindow: () => ({ IOUtils, PathUtils: { profileDir: 'profile', join: (...parts) => parts.join('/') } }),
       Items: { get: id => id === 2 ? note : id === 3 ? other : attachment }, Libraries: { get: () => group ? { libraryType: 'group', groupID: 42 } : { libraryType: 'user' } },
       Reader: { _readers: readers, registerEventListener: (_, fn) => { handler = fn; }, unregisterEventListener() {} },
-      Notifier: { registerObserver: obj => { observer = obj; return 1; }, unregisterObserver() {} },
+      Notifier: { registerObserver: obj => { observer = obj; return ++registrations; }, unregisterObserver() {} },
       getTempDirectory: file, File: { putContentsAsync: async () => {}, getContentsAsync: async channel => {
         assert.equal(typeof channel, 'object', 'XPI resources must use a channel, not HTTP URL parsing');
         assert.equal(channel.loadUsingSystemPrincipal, true);
@@ -110,6 +119,7 @@ async function fixture(t, { delayedStart = false, delayedSend = false, group = f
     },
     closeFirst() { readers.shift(); observer.notify('close', 'tab'); },
     select() { observer.notify('select', 'tab'); },
+    files, IOUtils, get registrations() { return registrations; },
     shutdown: () => context.Listener.shutdown(), requests, processes, launch, readers, alerts, searches, commands, timers, confirmations,
     set confirmResult(value) { confirmResult = value; },
     set note(value) { note = value === null ? null : { key: 'NOTE', libraryID: 1, getNote: () => value }; },
@@ -280,6 +290,135 @@ test('group annotations use a group PDF link', async t => {
 });
 
 const click = target => ({ currentTarget: target, target, preventDefault() {}, stopPropagation() {} });
+function catchUp(f) {
+  f.arrow.onclick(click(f.arrow));
+  const option = f.doc.querySelector('.codex-listener-menu').children.find(e => e.textContent === '一键补发');
+  return option.onclick(click(option));
+}
+
+test('one-shot catch-up works offline from the listener and persists only the latest successful state', async t => {
+  const f = await fixture(t);
+  f.annotations = [annotation('first')]; f.note = '<p>first</p>';
+  await catchUp(f);
+  assert.equal(f.files.size, 1);
+  assert.equal(f.button.getAttribute('aria-pressed'), 'false');
+  assert.equal(f.processes[0].killed, true);
+  assert.equal(f.registrations, 1);
+  assert.deepEqual(payload(f.sends()[0]).changes.map(c => c.action), ['add', 'add']);
+  f.annotations = [annotation('next')]; f.note = null; f.event();
+  await f.run(1500);
+  assert.equal(f.sends().length, 1);
+  const g = await fixture(t, { files: f.files });
+  g.annotations = [annotation('next')];
+  await catchUp(g);
+  const [edit, removal] = payload(g.sends()[0]).changes;
+  assert.equal(edit.action, 'modify'); assert.equal(edit.before.comment, 'first');
+  assert.equal(edit.after.comment, 'next');
+  assert.equal(removal.action, 'delete'); assert.equal(removal.before.html, '<p>first</p>');
+  assert.equal(g.files.size, 1);
+  assert.ok(![...g.files.values()][0].includes('first'));
+  await catchUp(g);
+  assert.equal(g.sends().length, 1);
+  assert.equal(g.processes.length, 1);
+  assert.equal(g.button.textContent, '无待补发');
+  await g.run(2200); assert.equal(g.button.textContent, '○ 监听');
+});
+
+test('ordinary listening does not mark older unsent annotations delivered, including after restart', async t => {
+  const f = await fixture(t);
+  f.annotations = [annotation('offline')];
+  await f.button.onclick();
+  assert.equal(f.files.size, 0);
+  f.note = '<p>live only</p>'; f.event(); await f.run(1500);
+  assert.equal(f.files.size, 1);
+  assert.equal(payload(f.sends()[0]).changes.length, 1);
+  await f.button.onclick();
+  const g = await fixture(t, { files: f.files });
+  g.note = '<p>live only</p>'; g.annotations = [annotation('offline')];
+  await catchUp(g);
+  assert.deepEqual(payload(g.sends()[0]).changes.map(c => c.after.comment), ['offline']);
+  g.annotations = [];
+  await catchUp(g);
+  assert.equal(payload(g.sends()[1]).changes[0].before.comment, 'offline');
+});
+
+test('catch-up during listening merges pending edits, never starts another observer or shifts fixed timers', async t => {
+  for (const fixed of [false, true]) {
+    const f = await fixture(t);
+    if (fixed) toggleTiming(f);
+    f.annotations = [annotation('offline')]; await f.button.onclick();
+    f.note = '<p>pending</p>'; f.event();
+    const timer = pendingSendTimer(f, 1500);
+    await catchUp(f);
+    assert.equal(payload(f.sends()[0]).changes.length, 2);
+    assert.equal(f.button.getAttribute('aria-pressed'), 'true');
+    assert.equal(f.processes.length, 1); assert.equal(f.registrations, 1);
+    assert.equal(pendingSendTimer(f, 1500), timer);
+    await f.run(1500); assert.equal(f.sends().length, 1);
+    f.annotations = [annotation('live')]; f.event(); await f.run(1500);
+    assert.equal(payload(f.sends()[1]).changes[0].before.comment, 'offline');
+    await catchUp(f); assert.equal(f.sends().length, 2);
+  }
+});
+
+test('catch-up honors deferrals, an offline revert and the target conversation', async t => {
+  const f = await fixture(t);
+  f.annotations = [annotation('a')]; await catchUp(f);
+  await f.button.onclick(); f.annotations = [annotation('b')]; f.event();
+  f.confirmResult = false; await f.button.onclick();
+  await catchUp(f);
+  assert.equal(payload(f.sends()[1]).changes[0].after.comment, 'b');
+  f.annotations = [annotation('a')]; await f.button.onclick();
+  f.annotations = [annotation('b')]; f.event(); await catchUp(f); await f.run(1500);
+  assert.equal(f.sends().length, 2);
+  await f.button.onclick();
+  const name = 'extensions.zotero-codex-listener.targets';
+  f.saved.set(name, '{"1/PDF":"87654321-1234-1234-1234-123456789abc"}');
+  await catchUp(f);
+  assert.equal(payload(f.sends()[2]).changes[0].action, 'add');
+  assert.equal(f.files.size, 2);
+  f.saved.delete(name); await catchUp(f);
+  assert.equal(f.sends().length, 3);
+});
+
+test('failed catch-up stays pending and double clicks cannot send twice', async t => {
+  const f = await fixture(t, { delayedSend: true });
+  f.annotations = [annotation('retry')];
+  const first = catchUp(f); await tick();
+  await catchUp(f); assert.equal(f.sends().length, 1);
+  f.processes[0].reply(f.sends()[0], 'failure'); await first;
+  assert.equal(f.files.size, 0); assert.equal(f.alerts.length, 1);
+  const retry = catchUp(f); await tick();
+  assert.equal(f.sends().length, 2);
+  f.processes[1].reply(f.sends()[1]); await retry;
+  assert.equal(f.files.size, 1);
+  await catchUp(f); assert.equal(f.sends().length, 2);
+});
+
+test('a partial large batch is resumed at the first unacknowledged change', async t => {
+  const f = await fixture(t, { delayedSend: true });
+  f.annotations = [annotation('a'.repeat(105000)), { ...annotation('b'.repeat(105000)), key: 'NEXT' }];
+  const first = catchUp(f); await tick();
+  f.processes[0].reply(f.sends()[0]); await tick();
+  f.processes[0].reply(f.sends()[1], 'failure'); await first;
+  const retry = catchUp(f); await tick();
+  assert.deepEqual(payload(f.sends()[2]).changes.map(c => c.after.key), ['NEXT']);
+  f.processes[1].reply(f.sends()[2]); await retry;
+  await catchUp(f); assert.equal(f.sends().length, 3);
+});
+
+test('unreadable history does not cause a silent full resend; save failure reports possible duplicates', async t => {
+  const f = await fixture(t);
+  f.annotations = [annotation('once')]; await catchUp(f);
+  const path = [...f.files.keys()][0];
+  f.files.set(path, 'broken');
+  await catchUp(f); assert.equal(f.sends().length, 1); assert.equal(f.alerts.length, 1);
+  f.files.clear();
+  f.IOUtils.writeJSON = async () => { throw new Error('disk full'); };
+  await catchUp(f);
+  assert.match(f.alerts[1].message, /已投递.*可能重复/);
+});
+
 function setDelay(f, value) {
   f.promptValue = value;
   f.arrow.onclick(click(f.arrow));
@@ -442,7 +581,7 @@ test('settings arrow opens a menu and saves the target without starting the list
   const menu = f.doc.querySelector('.codex-listener-menu');
   assert.ok(menu); assert.equal(f.arrow.getAttribute('aria-expanded'), 'true');
   assert.equal(menu.style.left, '600px'); assert.equal(menu.style.top, '44px');
-  assert.deepEqual(menu.children.map(e => e.textContent), ['设置目标会话…', '计时方式：修改后等待', '发送间隔…', '无改动超时…', 'Node.js 路径…']);
+  assert.deepEqual(menu.children.map(e => e.textContent), ['设置目标会话…', '一键补发', '计时方式：修改后等待', '发送间隔…', '无改动超时…', 'Node.js 路径…']);
   f.promptValue = 'codex://threads/87654321-1234-1234-1234-123456789abc';
   menu.children[0].onclick(click(menu.children[0]));
   assert.equal(f.arrow.getAttribute('aria-expanded'), 'false');

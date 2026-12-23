@@ -7,6 +7,7 @@ var Listener = (() => {
   const controls = new Map();
   const menus = new Set();
   let active = null, starting = null, epoch = 0, observer, timer, heartbeat, idleTimer, bridgeFile, rpc;
+  let saving, notice;
   let idleStoppedItem = null;
   let lastError = '', errorItem = null;
   const pref = name => Zotero.Prefs.get(PREF + name, true) || '';
@@ -87,7 +88,7 @@ var Listener = (() => {
     const result = new Map();
     for (const item of attachment.getAnnotations()) {
       if (item.deleted) continue;
-      result.set(key(item), {
+      result.set(item.key, {
         key: item.key, kind: 'annotation', type: item.annotationType,
         text: item.annotationText || '', comment: item.annotationComment || '',
         page: item.annotationPageLabel || '', color: item.annotationColor || '',
@@ -97,9 +98,41 @@ var Listener = (() => {
     }
     for (const id of paper.isRegularItem() ? paper.getNotes() : []) {
       const item = Zotero.Items.get(id);
-      if (item && !item.deleted) result.set(key(item), { key: item.key, kind: 'note', html: item.getNote() });
+      if (item && !item.deleted) result.set(item.key, { key: item.key, kind: 'note', html: item.getNote() });
     }
     return result;
+  }
+
+  // The live baseline tracks this run. Only acknowledged changes enter the persistent record.
+  async function historyFor(attachment, threadId) {
+    const { IOUtils, PathUtils } = Zotero.getMainWindow();
+    const dir = PathUtils.join(PathUtils.profileDir, 'zotero-codex-listener');
+    const path = PathUtils.join(dir, `${attachment.libraryID}-${attachment.key}-${threadId}.json`);
+    if (saving) await saving;
+    await IOUtils.makeDirectory(dir, { ignoreExisting: true });
+    const entries = await IOUtils.exists(path) ? await IOUtils.readJSON(path) : [];
+    if (!Array.isArray(entries)) throw new Error('本地投递记录无效，已取消发送。');
+    const sent = new Map(entries);
+    return { sent, save: () => IOUtils.writeJSON(path, [...sent], { tmpPath: path + '.tmp' }) };
+  }
+  async function deliver(connection, current, changes) {
+    const { history, paper, threadId } = current;
+    for (const batch of ListenerCore.batches(paper, changes)) {
+      await connection.call({ action: 'send', threadId, prompt: batch.text });
+      for (const { before, after } of batch.changes) {
+        if (after) history.sent.set(after.key, after);
+        else history.sent.delete(before.key);
+      }
+      try { saving = history.save(); await saving; }
+      catch { throw new Error('已投递，但未能保存本地记录。再次补发可能重复。'); }
+      finally { saving = null; }
+    }
+  }
+  function showResult(itemID, count) {
+    const result = { itemID, label: count ? `已补发 ${count}` : '无待补发' };
+    notice = result;
+    render();
+    setTimeout(() => { if (notice === result) { notice = null; render(); } }, 2200);
   }
 
   function occupied(itemID) {
@@ -130,6 +163,8 @@ var Listener = (() => {
       const error = errorItem === itemID && lastError;
       const timedOut = idleStoppedItem === itemID;
       button.textContent = connecting ? '◌ 连接中' : running ? (active.sending ? '● 发送中' : '● 监听中') : error ? '● 已停止' : timedOut ? '○ 超时停止' : '○ 监听';
+      if (connecting && starting.once) button.textContent = '◌ 补发中';
+      else if (!connecting && !active?.sending && notice?.itemID === itemID) button.textContent = (running ? '● ' : '') + notice.label;
       const accent = error ? 'var(--accent-red, #db2c3a)' : running ? 'var(--accent-green, #39bf68)' : '';
       button.style.color = accent ? `color-mix(in srgb, currentColor 45%, ${accent})` : 'inherit';
       button.setAttribute('aria-pressed', String(running));
@@ -143,7 +178,7 @@ var Listener = (() => {
     clearTimeout(timer); clearTimeout(heartbeat); clearTimeout(idleTimer);
     timer = null;
     idleStoppedItem = timedOutItem;
-    active = null; starting = null; rpc?.close(); rpc = null;
+    active = null; starting = null; notice = null; rpc?.close(); rpc = null;
     render();
   }
   async function stopByUser() {
@@ -230,6 +265,9 @@ var Listener = (() => {
     popup.style.top = `${rect.bottom + 4}px`;
     for (const [label, action] of [
       ['设置目标会话…', () => configure(reader)],
+      ['一键补发', () => {
+        if (!starting && !active?.sending && !active?.stopping) return active ? flush(true) : start(reader, true);
+      }],
       [`计时方式：${fixedInterval() ? '固定间隔' : '修改后等待'}`, () => { save('timing', fixedInterval() ? 'idle' : 'fixed'); schedule(true); }],
       ['发送间隔…', configureDelay],
       ['无改动超时…', configureIdle],
@@ -238,10 +276,11 @@ var Listener = (() => {
       const option = doc.createElement('button'); option.textContent = label;
       option.setAttribute('role', 'menuitem');
       option.style.cssText = 'display:block;border:0;background:transparent;color:inherit;padding:7px 12px;width:100%;text-align:left;cursor:pointer;';
-      option.onclick = event => {
+      if (label === '一键补发') option.disabled = !!(starting || active?.sending || active?.stopping);
+      option.onclick = async event => {
         event.preventDefault(); event.stopPropagation(); close();
         if (occupied(reader.itemID)) return;
-        try { action(); } catch (error) { fail(reader.itemID, error); }
+        try { await action(); } catch (error) { fail(reader.itemID, error); }
       };
       popup.append(option);
     }
@@ -282,27 +321,40 @@ var Listener = (() => {
     render();
   }
 
-  async function start(reader) {
+  async function start(reader, once = false) {
     const attachment = Zotero.Items.get(reader.itemID);
     if (!targets()[key(attachment)] && !configure(reader)) return;
     if (active || starting) return;
     for (const close of menus) close();
-    lastError = ''; errorItem = null; idleStoppedItem = null;
+    lastError = ''; errorItem = null; idleStoppedItem = null; notice = null;
     const generation = ++epoch;
-    starting = { itemID: reader.itemID }; render();
+    starting = { itemID: reader.itemID, once }; render();
     const before = snapshot(reader.itemID), paper = attachment.parentItem || attachment;
+    const threadId = ListenerCore.parseThread(targets()[key(attachment)]);
+    const current = {
+      itemID: reader.itemID, threadId, before, observed: before, sending: false,
+      paper: { title: paper.getField('title'), libraryID: paper.libraryID, itemKey: paper.key, attachmentKey: attachment.key }
+    };
     const connection = new Bridge();
     rpc = connection;
     try {
+      current.history = await historyFor(attachment, threadId);
+      if (generation !== epoch) return;
+      if (once) {
+        const changes = ListenerCore.diff(current.history.sent, before);
+        if (changes.length) {
+          await connection.start();
+          await deliver(connection, current, changes);
+        }
+        if (generation === epoch) { stop(); showResult(reader.itemID, changes.length); }
+        return;
+      }
       await connection.start();
       if (generation !== epoch) { connection.close(); return; }
       await connection.call({ action: 'status' });
     } catch (error) { if (generation === epoch) fail(reader.itemID, error); return; }
     if (generation !== epoch) { connection.close(); return; }
-    starting = null; active = {
-      itemID: reader.itemID, threadId: targets()[key(attachment)], before, observed: before, sending: false,
-      paper: { title: paper.getField('title'), libraryID: paper.libraryID, itemKey: paper.key, attachmentKey: attachment.key }
-    };
+    starting = null; active = current;
     render(); schedule(); pulse(generation); resetIdle();
   }
   function schedule(reset = false) {
@@ -314,19 +366,23 @@ var Listener = (() => {
       void flush();
     }, Math.round(sendDelay() * 1000));
   }
-  async function flush() {
+  async function flush(catchUp = false) {
     const current = active, connection = rpc;
     if (!current || current.sending) return;
     try {
-      const after = snapshot(current.itemID), changes = ListenerCore.diff(current.before, after);
-      if (!changes.length) return;
+      const after = snapshot(current.itemID);
+      const changes = ListenerCore.diff(catchUp ? current.history.sent : current.before, after);
+      if (!changes.length) {
+        if (catchUp) { current.before = after; showResult(current.itemID, 0); }
+        return;
+      }
       current.sending = true; render();
-      const text = ListenerCore.prompt(current.paper, changes);
       current.inFlight = after;
-      current.delivery = connection.call({ action: 'send', threadId: current.threadId, prompt: text });
+      current.delivery = deliver(connection, current, changes);
       await current.delivery;
       if (active !== current) return;
       current.before = after; current.sending = false; render(); schedule();
+      if (catchUp) showResult(current.itemID, changes.length);
     } catch (error) { if (active === current) fail(current.itemID, error); }
     finally { current.inFlight = null; current.delivery = null; }
   }

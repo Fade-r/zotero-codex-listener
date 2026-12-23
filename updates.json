@@ -3,9 +3,9 @@
     "zotero-codex-listener@fade-r.github.io": {
       "updates": [
         {
-          "version": "0.1.9",
-          "update_link": "https://github.com/Fade-r/zotero-codex-listener/releases/download/v0.1.9/zotero-codex-listener-0.1.9.xpi",
-          "update_hash": "sha256:9bef0adf170decd12d4dfa9ac720d156bc91eb8dcb41d99f38bed8272f358bdc",
+          "version": "0.1.10",
+          "update_link": "https://github.com/Fade-r/zotero-codex-listener/releases/download/v0.1.10/zotero-codex-listener-0.1.10.xpi",
+          "update_hash": "sha256:b0fabfd03c999b40f14bd65befc87de34f5519e097fb20831aea8268a819408d",
           "applications": {
             "zotero": {
               "strict_min_version": "7.0",
