@@ -74,7 +74,7 @@ export async function handle(input) {
   return { sent: true };
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] === '--stdio' || (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)) {
   const lines = createInterface({ input: process.stdin });
   let chain = Promise.resolve();
   lines.on('line', line => {

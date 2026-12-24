@@ -1,10 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import vm from 'node:vm';
 import { readFile } from 'node:fs/promises';
 
 const core = await readFile(new URL('../addon/content/core.js', import.meta.url), 'utf8');
 const listener = await readFile(new URL('../addon/content/listener.js', import.meta.url), 'utf8');
+const bridge = await readFile(new URL('../addon/content/bridge.mjs', import.meta.url), 'utf8');
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; };
 
@@ -43,7 +45,7 @@ async function fixture(t, { delayedStart = false, delayedSend = false, group = f
   const alerts = [], searches = [], commands = [], confirmations = [];
   let confirmResult = false, note = null;
   let promptValue = null;
-  const file = () => ({ path: 'test-temp/bridge.mjs', append() {}, createUnique() {}, clone: file, exists: () => false });
+  const launches = [];
   const doc = createDoc();
   const paper = { key: 'PAPER', libraryID: 1, isRegularItem: () => true, getNotes: () => note ? [2] : [], getField: () => 'Synthetic paper' };
   const attachment = { key: 'PDF', libraryID: 1, parentItem: paper, getAnnotations: () => annotations };
@@ -67,6 +69,7 @@ async function fixture(t, { delayedStart = false, delayedSend = false, group = f
     },
     async call(options) {
       commands.push(options.command);
+      launches.push([...options.arguments]);
       if (delayedStart) await launch.promise;
       let read;
       const process = {
@@ -90,17 +93,17 @@ async function fixture(t, { delayedStart = false, delayedSend = false, group = f
       Items: { get: id => id === 2 ? note : id === 3 ? other : attachment }, Libraries: { get: () => group ? { libraryType: 'group', groupID: 42 } : { libraryType: 'user' } },
       Reader: { _readers: readers, registerEventListener: (_, fn) => { handler = fn; }, unregisterEventListener() {} },
       Notifier: { registerObserver: obj => { observer = obj; return ++registrations; }, unregisterObserver() {} },
-      getTempDirectory: file, File: { putContentsAsync: async () => {}, getContentsAsync: async channel => {
+      File: { getContentsAsync: async channel => {
         assert.equal(typeof channel, 'object', 'XPI resources must use a channel, not HTTP URL parsing');
         assert.equal(channel.loadUsingSystemPrincipal, true);
         assert.equal(channel.uri, 'jar:file:///plugin.xpi!/content/bridge.mjs');
-        return '';
+        return bridge;
       } }, logError() {}
     },
     Services: { prompt: { BUTTON_TITLE_IS_STRING: 127, BUTTON_POS_0: 1, BUTTON_POS_1: 256,
       confirmEx(_win, title, message, _flags, yes, no) { confirmations.push({ title, message, yes, no }); return confirmResult ? 0 : 1; },
       alert(_win, title, message) { alerts.push({ title, message }); }, prompt(_win, _title, _message, input) { if (promptValue === null) return false; input.value = promptValue; return true; } } },
-    Components: { interfaces: { nsIFile: { DIRECTORY_TYPE: 1 } } }, rootURI: 'jar:file:///plugin.xpi!/',
+    rootURI: 'jar:file:///plugin.xpi!/',
     ChromeUtils: { importESModule: name => name.includes('NetUtil') ? { NetUtil: { newChannel: options => options } } : name.includes('Subprocess') ? { Subprocess } : {
       setTimeout: (fn, ms) => { timers.set(++timerID, { fn, ms }); return timerID; }, clearTimeout: id => timers.delete(id)
     } }
@@ -119,7 +122,7 @@ async function fixture(t, { delayedStart = false, delayedSend = false, group = f
     },
     closeFirst() { readers.shift(); observer.notify('close', 'tab'); },
     select() { observer.notify('select', 'tab'); },
-    files, IOUtils, get registrations() { return registrations; },
+    files, IOUtils, launches, get registrations() { return registrations; },
     shutdown: () => context.Listener.shutdown(), requests, processes, launch, readers, alerts, searches, commands, timers, confirmations,
     set confirmResult(value) { confirmResult = value; },
     set note(value) { note = value === null ? null : { key: 'NOTE', libraryID: 1, getNote: () => value }; },
@@ -295,6 +298,28 @@ function catchUp(f) {
   const option = f.doc.querySelector('.codex-listener-menu').children.find(e => e.textContent === '一键补发');
   return option.onclick(click(option));
 }
+
+test('start, reconnect and catch-up run the packaged bridge without a temporary script', async t => {
+  const f = await fixture(t);
+  for (let i = 0; i < 2; i++) {
+    await f.button.onclick();
+    assert.equal(f.button.textContent, '● 监听中');
+    await f.button.onclick();
+  }
+  f.annotations = [annotation('private annotation')];
+  await catchUp(f);
+  assert.equal(f.sends().length, 1);
+  assert.equal(f.launches.length, 3);
+  for (const args of f.launches) {
+    assert.deepEqual(args, ['--input-type=module', '--eval', bridge, '--', '--stdio']);
+  }
+  // An unknown action exercises real Node stdio without contacting Codex.
+  const result = execFileSync(process.execPath, f.launches[0], {
+    input: '{"id":42,"action":"probe"}\n', encoding: 'utf8', timeout: 5000,
+    env: { ...process.env, TMP: 'missing-temp', TEMP: 'missing-temp', TMPDIR: 'missing-temp' }
+  });
+  assert.deepEqual(JSON.parse(result), { id: 42, error: '未知操作' });
+});
 
 test('one-shot catch-up works offline from the listener and persists only the latest successful state', async t => {
   const f = await fixture(t);

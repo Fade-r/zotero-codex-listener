@@ -1,4 +1,4 @@
-/* global Zotero, Services, ChromeUtils, Components, rootURI, ListenerCore */
+/* global Zotero, Services, ChromeUtils, rootURI, ListenerCore */
 var Listener = (() => {
   const ID = 'zotero-codex-listener@fade-r.github.io';
   const PREF = 'extensions.zotero-codex-listener.';
@@ -6,7 +6,7 @@ var Listener = (() => {
   const { setTimeout, clearTimeout } = ChromeUtils.importESModule('resource://gre/modules/Timer.sys.mjs');
   const controls = new Map();
   const menus = new Set();
-  let active = null, starting = null, epoch = 0, observer, timer, heartbeat, idleTimer, bridgeFile, rpc;
+  let active = null, starting = null, epoch = 0, observer, timer, heartbeat, idleTimer, bridgeSource, rpc;
   let saving, notice;
   let idleStoppedItem = null;
   let lastError = '', errorItem = null;
@@ -35,7 +35,10 @@ var Listener = (() => {
     closed = false;
     async start() {
       const command = await nodeCommand();
-      this.process = await Subprocess.call({ command, arguments: [bridgeFile.path], stderr: 'pipe' });
+      // Only bundled code goes on the command line. Per-session data stays on stdin.
+      this.process = await Subprocess.call({
+        command, arguments: ['--input-type=module', '--eval', bridgeSource, '--', '--stdio'], stderr: 'pipe'
+      });
       if (this.closed) { await this.process.kill(); throw new Error('监听已停止'); }
       this.read().catch(error => this.close(error));
       (async () => { while (await this.process.stderr.readString()) {} })().catch(() => {});
@@ -404,11 +407,7 @@ var Listener = (() => {
   async function startup() {
     const { NetUtil } = ChromeUtils.importESModule('resource://gre/modules/NetUtil.sys.mjs');
     const channel = NetUtil.newChannel({ uri: rootURI + 'content/bridge.mjs', loadUsingSystemPrincipal: true });
-    const source = await Zotero.File.getContentsAsync(channel, 'UTF-8');
-    const directory = Zotero.getTempDirectory(); directory.append('zotero-codex-listener');
-    directory.createUnique(Components.interfaces.nsIFile.DIRECTORY_TYPE, 0o700);
-    bridgeFile = directory.clone(); bridgeFile.append('bridge.mjs');
-    await Zotero.File.putContentsAsync(bridgeFile.path, source);
+    bridgeSource = await Zotero.File.getContentsAsync(channel, 'UTF-8');
     Zotero.Reader.registerEventListener('renderToolbar', toolbar, ID);
     observer = Zotero.Notifier.registerObserver({ notify(event, type) {
       if (type === 'tab') {
@@ -437,7 +436,6 @@ var Listener = (() => {
     for (const close of menus) close();
     for (const control of controls.keys()) if (connected(control)) control.remove();
     controls.clear();
-    if (bridgeFile?.exists()) { const parent = bridgeFile.parent; bridgeFile.remove(false); parent.remove(false); }
   }
   return { startup, shutdown, attachExisting, checkReader };
 })();

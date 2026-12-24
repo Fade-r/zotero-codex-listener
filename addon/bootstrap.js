@@ -1,11 +1,11 @@
-/* global Zotero, Services, Components, ChromeUtils */
+/* global Zotero, Services, ChromeUtils */
 var listener;
 function install() {}
 function uninstall() {}
 async function startup({ rootURI }) {
   await Zotero.initializationPromise;
   await Zotero.uiReadyPromise;
-  const scope = { Zotero, Services, Components, ChromeUtils, rootURI };
+  const scope = { Zotero, Services, ChromeUtils, rootURI };
   for (const file of ['core.js', 'listener.js']) {
     Services.scriptloader.loadSubScriptWithOptions(rootURI + 'content/' + file, {
       target: scope, charset: 'UTF-8', ignoreCache: true, allowUnsafeURL: true
